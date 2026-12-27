@@ -105,7 +105,7 @@
       raf = requestAnimationFrame(frame); const gap = at - last, dt = Math.min(100, gap); last = at; if (!document.hidden && governor.frame(gap, singing && stage.st.status === 'ready')) level = governor.level; const a = performance.now(), pos = stage.tick();
       if (singing) { lane?.draw(pos, dt); lyrics?.draw(pos, dt, stage.rate, ui.theme.reduce_motion); if (at - tone > 200) { tone = at; side(pos); } } perf.add(at, performance.now() - a);
     });
-    const size = () => { W = innerWidth; H = innerHeight; }, fs = () => (full = !!document.fullscreenElement); addEventListener('resize', size); document.addEventListener('fullscreenchange', fs);
+    const size = () => { W = innerWidth; H = innerHeight; if (governor.limit(devicePixelRatio || 1)) level = governor.level; }, fs = () => (full = !!document.fullscreenElement); addEventListener('resize', size); document.addEventListener('fullscreenchange', fs); size();
     (window as unknown as Record<string, unknown>).__stage = { stage, room, perf: () => perf.read(), reset: () => perf.reset(), level: () => level }; let off: (() => void) | undefined, gone = false; if (mock && !query.has('mic')) void import('../demo/sim').then((m) => { if (!gone) off = m.attach(stage); });
     return () => { gone = true; off?.(); cancelAnimationFrame(raf); removeEventListener('resize', size); document.removeEventListener('fullscreenchange', fs); stage.dispose(); delete (window as unknown as Record<string, unknown>).__stage; };
   });

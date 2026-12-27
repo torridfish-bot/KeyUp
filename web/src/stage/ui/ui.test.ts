@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { alignOf, defaults, fit, ITEMS, preset, resolve, snap, store, type Shape } from './layout';
 import { nearest } from './nav';
 import { shadeAt } from './shade';
-import { Governor } from '../render/quality';
+import { canvasScale, Governor } from '../render/quality';
 
 const land: Shape = { portrait: false, layout: 'karaoke', laneHeight: 0.27 };
 describe('stage layout', () => {
@@ -34,6 +34,9 @@ describe('Governor', () => {
   it('lowers effects until the frame rate is good', () => expect(run(new Governor(), (l) => [30, 38, 60, 60][l], 60)).toBe(2));
   it('restores everything when lowering does not help', () => { const g = new Governor(); expect(run(g, () => 30, 60)).toBe(0); expect(run(g, () => 30, 60)).toBe(0); });
   it('aims for 60 when the screen is known to be faster', () => { const g = new Governor(); for (let i = 0; i < 400; i++) g.frame(1000 / 75, false); expect(run(g, (l) => (l ? 72 : 51), 20)).toBe(1); });
+  it('accepts 30 on a 30 Hz screen', () => { const g = new Governor(); for (let i = 0; i < 150; i++) g.frame(1000 / 30, false); g.frame(1000 / 30); expect(g.enough).toBeCloseTo(27.6); for (let i = 0; i < 1800; i++) expect(g.frame(1000 / 30)).toBe(false); expect(g.level).toBe(0); });
+  it('keeps the text sharp on a screen without scaling', () => { const g = new Governor(); g.limit(1); let top = 0; for (let i = 0; i < 1800; i++) { g.frame(g.level ? 25 : 40); top = Math.max(top, g.level); } expect(top).toBe(1); expect(canvasScale(top)).toBe(1); });
+  it('gives the resolution back when the window moves to a screen without scaling', () => { const g = new Governor(); expect(run(g, (l) => [30, 38, 60, 60][l], 60)).toBe(2); expect(g.limit(2)).toBe(false); expect(g.limit(1)).toBe(true); expect(g.level).toBe(1); });
   it('ignores a hidden tab', () => { const g = new Governor(); for (let i = 0; i < 60; i++) g.frame(1000); expect(g.level).toBe(0); });
   it('retries a level once after a song change', () => { const g = new Governor(), slow = (l: number) => (l ? 60 : 30); expect(run(g, slow, 20)).toBe(1); expect(g.relax()).toBe(true); expect(run(g, slow, 20)).toBe(1); expect(g.relax()).toBe(false); });
 });

@@ -558,7 +558,19 @@ fn deck_thread(shared: Arc<Shared>, blocks: rtrb::Producer<crate::deck::Block>, 
     }
 }
 
+/// The picture comes first: every pitch carries the time at which it was sung, so an analysis that is a little late
+/// gives the same score, but a frame that is late can be seen. Playback has threads of its own.
+#[cfg(target_os = "linux")]
+fn yield_to_the_picture() {
+    // SAFETY: plain system call. On Linux, 0 stands for the calling thread only.
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 5) } != 0 {
+        tracing::debug!("analysis keeps its priority: {}", std::io::Error::last_os_error());
+    }
+}
+
 fn analysis_thread(mut a: Analysis, rx: Receiver<Msg>, alive: Receiver<()>) {
+    #[cfg(target_os = "linux")]
+    yield_to_the_picture();
     loop {
         for m in rx.try_iter() {
             a.handle(m);

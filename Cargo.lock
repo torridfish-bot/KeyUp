@@ -1944,6 +1944,7 @@ dependencies = [
  "hound",
  "kara-core",
  "kara-dsp",
+ "libc",
  "realfft",
  "rtrb",
  "rubato",

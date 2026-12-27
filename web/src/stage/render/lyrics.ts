@@ -3,6 +3,8 @@ import { countdown, karaokeSlots } from '../chart/lyrics';
 import { lineAt, type PLine, type Prepared } from '../chart/prepare';
 import { fontStack, lineLang, LineArt, type Style } from './text';
 
+/** 每格最多花多少時間、畫幾段。畫布的工作有一部分之後才在顯示卡上做，時間量不到，所以段數也要有上限。 */
+const WARM_MS = 3, WARM_STEPS = 3;
 type Block = { line: PLine; art: LineArt; under: LineArt[]; w: number; h: number };
 export type LyricsOptions = { prefs: LyricPrefs; colors: Record<Part, string>; /** 只有一位歌手時所有句子同色 */ solo: boolean; lang: Lang; /** `UiPrefs.theme.font` */ font?: string; /** 直向畫面：字以高度為準、置中並允許多換一行 */ portrait: boolean };
 
@@ -25,8 +27,8 @@ export class LyricsView {
     }
     this.size = size; let y = 0; this.tops = this.blocks.map((b, i) => { const top = y; y += b.h + size * (this.blocks[i + 1] && this.blocks[i + 1].line.paragraph !== b.line.paragraph ? 1.3 : 0.42); return top; });
   }
-  /** 每格最多先畫好一句，避免在換句時一次畫太多。 */
-  private warm(from: number) { for (let i = Math.max(0, from); i < Math.min(this.blocks.length, from + 5); i++) { const b = this.blocks[i], todo = [b.art, ...b.under].find((a) => !a.painted); if (todo) { todo.paint(); return; } } for (const [i, b] of this.blocks.entries()) if (b.art.painted && (i < from - 6 || i > from + 14)) { b.art.free(); b.under.forEach((u) => u.free()); return; } }
+  /** 先畫好後面幾句。每格只畫一小段，換句時才不會卡住畫面。 */
+  private warm(from: number) { for (let i = Math.max(0, from); i < Math.min(this.blocks.length, from + 5); i++) { const b = this.blocks[i], todo = [b.art, ...b.under].find((a) => !a.painted); if (todo) { const end = performance.now() + WARM_MS; for (let n = 0; n < WARM_STEPS && !todo.step() && performance.now() < end; n++); return; } } for (const [i, b] of this.blocks.entries()) if ([b.art, ...b.under].some((a) => a.begun) && (i < from - 6 || i > from + 14)) { b.art.free(); b.under.forEach((u) => u.free()); return; } }
   private put(b: Block, x: number, y: number, t: number, alpha: number, zoom = 1) { for (const a of [b.art, ...b.under]) if (!a.painted) a.paint(); b.art.draw(this.g, x, y, t, alpha, zoom); let v = y + b.art.height * zoom; for (const u of b.under) { u.draw(this.g, b.art.style.align === 'right' ? x + (b.art.width - u.width) * zoom : b.art.style.align === 'center' ? x + ((b.art.width - u.width) / 2) * zoom : x, v, t, alpha, zoom); v += u.height * zoom; } }
   private dots(x: number, y: number, n: number, alpha: number, color: string) { const g = this.g, r = this.size * 0.085; g.fillStyle = color; for (let i = 0; i < 3; i++) { g.globalAlpha = alpha * (i < n ? 0.95 : 0.22); g.beginPath(); g.arc(x + r + i * r * 3.6, y, r, 0, 7); g.fill(); } g.globalAlpha = 1; }
   draw(t: number, dt: number, rate: number, reduced = false) {

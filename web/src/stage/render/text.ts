@@ -12,13 +12,15 @@ export async function loadFonts(lines: Line[], lang: Lang): Promise<void> {
 export type Style = { size: number; max: number; stack: string; lang: Lang; ruby: LyricPrefs['ruby']; chinese: LyricPrefs['chinese_reading']; roman: boolean; translation: string | null; idle: number; outline: number; color: string; minRows: number; align: 'left' | 'center' | 'right' };
 type Glyph = { text: string; x: number; w: number; tw: number; ruby: string; rw: number; roman: string; ow: number };
 type Row = { y: number; h: number; base: number; x0: number; x1: number; cells: Cell[]; glyphs: Glyph[]; size: number };
+/** 分段畫時，每段最多幾個字。描邊和陰影每個字都要算一次，字多時一次畫完會卡住畫面。 */
+const CHUNK = 4;
 let pad: CanvasRenderingContext2D | null = null;
 const measure = () => (pad ??= document.createElement('canvas').getContext('2d')!);
 
 /** 一句歌詞的排版與兩張點陣圖（未唱、已唱）。每格畫面只需要貼圖，不必重新排字。 */
 export class LineArt {
   /** 只有整句時間時，開始後整句一起淡入。 */
-  readonly whole: boolean; readonly rows: Row[] = []; readonly width: number; readonly height: number; private idle: HTMLCanvasElement | null = null; private sung: HTMLCanvasElement | null = null; private trans: { text: string; y: number; x: number }[] = []; private readonly bleed: number; private tf = 0;
+  readonly whole: boolean; readonly rows: Row[] = []; readonly width: number; readonly height: number; private idle: HTMLCanvasElement | null = null; private sung: HTMLCanvasElement | null = null; private trans: { text: string; y: number; x: number }[] = []; private readonly bleed: number; private tf = 0; /** 畫到一半的工作與它的畫布 */ private work: Generator<void, void> | null = null; private drafts: HTMLCanvasElement[] = [];
   constructor(readonly line: Line, readonly style: Style) {
     const s = style, g = measure(), size = s.size, tk = line.tokens, lang = lineLang(line, s.lang), up = readings(line, s.lang, { ruby: s.ruby, chinese_reading: s.chinese }); this.whole = tk.length > 0 && tk.every((x) => x.start_ms === tk[0].start_ms && x.end_ms <= x.start_ms); this.bleed = Math.ceil(size * 0.34);
     const showRuby = up.some(Boolean), showRoman = s.roman && !(lang === 'ko' && showRuby) && tk.some((t) => t.roman), fr = size * 0.32, fo = Math.max(size * 0.27, 1);
@@ -34,30 +36,40 @@ export class LineArt {
     for (const r of this.rows) { const o = off(r.x1); r.x0 = o; r.x1 += o; for (const c of r.cells) { c.x0 += o; c.x1 += o; } for (const q of r.glyphs) q.x += o; } for (const t of this.trans) t.x = off(t.x);
   }
   get painted() { return !!this.idle; }
+  /** 已經開始畫，佔了記憶體。 */
+  get begun() { return !!this.idle || !!this.work; }
   /** 文字的左緣（倒數點對齊用）。 */
   get left() { return this.rows[0]?.x0 ?? 0; }
-  paint() {
-    if (this.idle) return; const { style: s, bleed: b } = this, W = Math.ceil(this.width + b * 2), H = Math.ceil(this.height + b * 2), make = () => { const c = document.createElement('canvas'); c.width = W; c.height = H; return c; }, idle = make(), sung = make();
-    const all = (g: CanvasRenderingContext2D, dx: number, mode: 'fill' | 'stroke', trans: boolean) => {
+  /** 一次畫完。畫到一半的從那裡接著畫。 */
+  paint() { while (!this.step()); }
+  /** 畫一小段，全部畫好時回傳 true。結果和一次畫完相同。 */
+  step(): boolean {
+    if (this.idle) return true; this.work ??= this.steps(); if (!this.work.next().done) return false; this.work = null; this.drafts = []; return true;
+  }
+  private *steps(): Generator<void, void> {
+    const { style: s, bleed: b } = this, W = Math.ceil(this.width + b * 2), H = Math.ceil(this.height + b * 2), make = () => { const c = document.createElement('canvas'); c.width = W; c.height = H; this.drafts.push(c); return c; }, idle = make(), sung = make();
+    const all = function* (this: LineArt, g: CanvasRenderingContext2D, dx: number, mode: 'fill' | 'stroke', trans: boolean): Generator<void, void> {
+      let n = 0;
       const put = (t: string, x: number, y: number) => (mode === 'fill' ? g.fillText(t, x, y) : g.strokeText(t, x, y));
       for (const r of this.rows) for (const q of r.glyphs) {
+        if (n++ % CHUNK === 0) yield;
         const k = r.size, y = b + r.y + r.base, z = s.size * k; g.font = `900 ${z}px ${s.stack}`; if (mode === 'stroke') g.lineWidth = z * 0.035 * s.outline; put(q.text, b + q.x + (q.w - q.tw * k) / 2 + dx, y);
         if (q.ruby) { g.font = `700 ${z * 0.32}px ${s.stack}`; if (mode === 'stroke') g.lineWidth = z * 0.02 * s.outline; put(q.ruby, b + q.x + (q.w - q.rw * k) / 2 + dx, y - z * 0.94); } if (q.roman) { g.font = `500 ${z * 0.27}px ${s.stack}`; if (mode === 'stroke') g.lineWidth = z * 0.016 * s.outline; put(q.roman, b + q.x + (q.w - q.ow * k) / 2 + dx, y + z * 0.46); }
       }
       if (trans) { g.font = `500 ${this.tf}px ${s.stack}`; if (mode === 'stroke') g.lineWidth = this.tf * 0.05 * s.outline; for (const t of this.trans) put(t.text, b + t.x + dx, b + t.y); }
-    };
+    }.bind(this);
     const g = idle.getContext('2d')!, h = sung.getContext('2d')!; g.lineJoin = h.lineJoin = 'round'; g.strokeStyle = h.strokeStyle = 'rgba(0,0,0,.85)';
     // 陰影單獨畫一次，才不會因為未唱的字是半透明而變淡。WebKit 用顯示卡算模糊時偶爾會混進殘留的畫面，字後面出現黑色方塊，所以這一步不用顯示卡；反正是模糊的，縮小來算才夠快
-    const z = Math.min(1, 40 / s.size), shade = document.createElement('canvas'); shade.width = Math.ceil(W * z); shade.height = Math.ceil(H * z); const d = shade.getContext('2d', { willReadFrequently: true })!;
-    d.scale(z, z); d.shadowColor = 'rgba(0,0,0,.62)'; d.shadowOffsetX = W * 2 * z; d.shadowOffsetY = s.size * 0.025 * z; d.fillStyle = '#000'; for (const blur of [0.17, 0.04]) { d.shadowBlur = s.size * blur * z; all(d, -W * 2, 'fill', true); }
+    const z = Math.min(1, 40 / s.size), shade = document.createElement('canvas'); this.drafts.push(shade); shade.width = Math.ceil(W * z); shade.height = Math.ceil(H * z); const d = shade.getContext('2d', { willReadFrequently: true })!;
+    d.scale(z, z); d.shadowColor = 'rgba(0,0,0,.62)'; d.shadowOffsetX = W * 2 * z; d.shadowOffsetY = s.size * 0.025 * z; d.fillStyle = '#000'; for (const blur of [0.17, 0.04]) { d.shadowBlur = s.size * blur * z; yield* all(d, -W * 2, 'fill', true); }
     g.drawImage(shade, 0, 0, shade.width / z, shade.height / z); shade.width = shade.height = 0;
-    if (s.outline > 0) { all(g, 0, 'stroke', true); all(h, 0, 'stroke', false); }
-    g.globalCompositeOperation = 'source-over'; g.fillStyle = `rgba(255,255,255,${s.idle})`; const t = this.trans; this.trans = []; all(g, 0, 'fill', true); this.trans = t; if (t.length) { g.fillStyle = 'rgba(255,255,255,.86)'; g.font = `500 ${this.tf}px ${s.stack}`; for (const q of t) g.fillText(q.text, b + q.x, b + q.y); }
-    h.fillStyle = s.color; all(h, 0, 'fill', false); this.idle = idle; this.sung = sung;
+    if (s.outline > 0) { yield* all(g, 0, 'stroke', true); yield* all(h, 0, 'stroke', false); }
+    g.globalCompositeOperation = 'source-over'; g.fillStyle = `rgba(255,255,255,${s.idle})`; const t = this.trans; yield* all(g, 0, 'fill', false); if (t.length) { g.fillStyle = 'rgba(255,255,255,.86)'; g.font = `500 ${this.tf}px ${s.stack}`; for (const q of t) g.fillText(q.text, b + q.x, b + q.y); }
+    h.fillStyle = s.color; yield* all(h, 0, 'fill', false); this.idle = idle; this.sung = sung;
   }
   /** 畫面上看得出差別的狀態；相同就不必重畫。 */
   stamp(t: number): string { return this.whole ? String(Math.round(Math.min(1, Math.max(0, (t - this.line.start_ms) / 180)) * 60)) : this.rows.map((r) => Math.round(fillX(r.cells, t))).join(','); }
-  free() { for (const c of [this.idle, this.sung]) if (c) c.width = c.height = 0; this.idle = this.sung = null; }
+  free() { for (const c of [this.idle, this.sung, ...this.drafts]) if (c) c.width = c.height = 0; this.idle = this.sung = this.work = null; this.drafts = []; }
   draw(g: CanvasRenderingContext2D, x: number, y: number, t: number, alpha: number, zoom = 1) {
     if (!this.idle || alpha <= 0.004) return; const b = this.bleed, idle = this.idle, sung = this.sung!; g.globalAlpha = alpha; g.drawImage(idle, x - b * zoom, y - b * zoom, idle.width * zoom, idle.height * zoom);
     if (this.whole) { const k = Math.min(1, Math.max(0, (t - this.line.start_ms) / 180)); if (k > 0) { g.globalAlpha = alpha * k; g.drawImage(sung, x - b * zoom, y - b * zoom, sung.width * zoom, sung.height * zoom); } g.globalAlpha = 1; return; }

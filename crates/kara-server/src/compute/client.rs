@@ -343,8 +343,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(30), h.download_at("/x", &to, |_, _| {}, TEST_PACE)).await.expect("the download does not end").unwrap();
         assert!(std::fs::read(&to).unwrap() == data, "the file is damaged");
         let _ = std::fs::remove_dir_all(dir);
-        let s = starts.lock().unwrap().clone();
-        s
+        starts.lock().unwrap().clone()
     }
     #[tokio::test]
     async fn a_download_that_slows_down_connects_again_and_goes_on() {

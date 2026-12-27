@@ -322,9 +322,11 @@ impl BleedCanceller {
                 let xi = (c * self.ring + (self.head + q) % self.ring) * bins;
                 let hi = (c * parts + q) * bins;
                 let (x, h, p) = (&self.x[xi..xi + bins], &self.h[hi..hi + bins], &self.p[hi..hi + bins]);
+                // Slices of a known length, or every access is checked and nothing runs in parallel.
+                let (spec, x_pow) = (&mut self.spec[..bins], &mut self.x_pow[..bins]);
                 for k in 0..bins {
-                    self.spec[k] += x[k] * h[k];
-                    self.x_pow[k] += p[k] * x[k].norm_sqr();
+                    spec[k] += x[k] * h[k];
+                    x_pow[k] += p[k] * x[k].norm_sqr();
                 }
             }
         }
@@ -394,9 +396,10 @@ impl BleedCanceller {
                 let xi = (c * self.ring + (self.head + q) % self.ring) * bins;
                 let hi = (c * parts + q) * bins;
                 let (x, h, p) = (&self.x[xi..xi + bins], &mut self.h[hi..hi + bins], &mut self.p[hi..hi + bins]);
+                let (x_pow, psd, err) = (&self.x_pow[..bins], &self.psd[..bins], &self.err[..bins]);
                 for k in 0..bins {
-                    let mu = p[k] / (0.5 * self.x_pow[k] + 2.0 * self.psd[k] + 1e-6);
-                    h[k] += (x[k].conj() * self.err[k]).scale(mu);
+                    let mu = p[k] / (0.5 * x_pow[k] + 2.0 * psd[k] + 1e-6);
+                    h[k] += (x[k].conj() * err[k]).scale(mu);
                     p[k] = (a2 * (1.0 - 0.5 * mu * x[k].norm_sqr()).max(0.0) * p[k] + (1.0 - a2) * h[k].norm_sqr()).clamp(1e-9, 1.0);
                 }
             }
@@ -430,9 +433,11 @@ impl BleedCanceller {
                 let xi = (c * self.ring + (at + q) % self.ring) * bins;
                 let hi = (c * parts + q) * bins;
                 let (x, h, p) = (&self.x[xi..xi + bins], &self.h[hi..hi + bins], &self.p[hi..hi + bins]);
+                // Slices of a known length, or every access is checked and nothing runs in parallel.
+                let (spec, x_pow) = (&mut self.spec[..bins], &mut self.x_pow[..bins]);
                 for k in 0..bins {
-                    self.spec[k] += x[k] * h[k];
-                    self.x_pow[k] += p[k] * x[k].norm_sqr();
+                    spec[k] += x[k] * h[k];
+                    x_pow[k] += p[k] * x[k].norm_sqr();
                 }
             }
         }
@@ -447,9 +452,10 @@ impl BleedCanceller {
                 let xi = (c * self.ring + (at + q) % self.ring) * bins;
                 let hi = (c * parts + q) * bins;
                 let (x, h, p) = (&self.x[xi..xi + bins], &mut self.h[hi..hi + bins], &self.p[hi..hi + bins]);
+                let (x_pow, err) = (&self.x_pow[..bins], &self.err[..bins]);
                 for k in 0..bins {
-                    let mu = p[k] / (0.5 * self.x_pow[k] + REPLAY_CAUTION * self.err[k].norm_sqr() + 1e-6);
-                    h[k] += (x[k].conj() * self.err[k]).scale(mu);
+                    let mu = p[k] / (0.5 * x_pow[k] + REPLAY_CAUTION * err[k].norm_sqr() + 1e-6);
+                    h[k] += (x[k].conj() * err[k]).scale(mu);
                 }
             }
         }

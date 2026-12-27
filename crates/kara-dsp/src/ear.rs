@@ -49,7 +49,14 @@ fn add(a: &mut [f32; 8], w: f32, x: &[f32; BLOCK], from: usize) {
     }
 }
 
+/// Outputs that `run_four` works out together.
+#[cfg(target_arch = "aarch64")]
+const FOUR: usize = 4;
+
 struct Conv {
+    /// The weights of four outputs next to each other, for `run_four`. Empty if the outputs do not add up to fours.
+    #[cfg(target_arch = "aarch64")]
+    fours: Vec<[f32; FOUR]>,
     inputs: usize,
     outputs: usize,
     /// For each output, one weight per entry of `taps`.
@@ -63,11 +70,74 @@ impl Conv {
         let taps = (0..inputs)
             .flat_map(|i| (0..mels).flat_map(move |m| (0..frames).map(move |f| (i * PLANE) as isize + (m as isize - (mels / 2) as isize) * dilation as isize + (f as isize - (frames / 2) as isize) * ROW as isize)))
             .collect::<Vec<_>>();
-        Self { inputs, outputs, weights: w.floats(outputs * taps.len()), bias: w.floats(outputs), taps }
+        let weights = w.floats(outputs * taps.len());
+        #[cfg(target_arch = "aarch64")]
+        let fours = if outputs % FOUR == 0 { weights.chunks_exact(FOUR * taps.len()).flat_map(|g| (0..taps.len()).map(|t| std::array::from_fn(|o| g[o * taps.len() + t]))).collect() } else { vec![] };
+        Self {
+            #[cfg(target_arch = "aarch64")]
+            fours,
+            inputs,
+            outputs,
+            weights,
+            bias: w.floats(outputs),
+            taps,
+        }
+    }
+    /// The same as `run_one`, for processors with small caches and a single load per cycle, such as those of a
+    /// Raspberry Pi: whatever is read serves four outputs at once. Written by hand because the compiler moves the
+    /// sums in and out of the registers, which takes twice as long.
+    #[cfg(target_arch = "aarch64")]
+    fn run_four(&self, x: &[f32], out: &mut [f32], skip: Option<&[f32]>, frames: std::ops::Range<usize>, bands: usize, relu: bool) {
+        use std::arch::aarch64::*;
+        let low = if relu { 0.0 } else { f32::MIN };
+        // As many bands as `run_one` writes.
+        let bands = bands.next_multiple_of(BLOCK);
+        let (Some(least), Some(most)) = (self.taps.iter().min(), self.taps.iter().max()) else { return };
+        // Everything that is read or written below lies between these two.
+        assert!(frames.end <= FRAMES && bands <= MELS && ((frames.start + 1) * ROW + PAD).checked_add_signed(*least).is_some());
+        assert!((frames.end * ROW + PAD + bands).checked_add_signed(*most).is_some_and(|end| end <= x.len()));
+        assert!(out.len() >= self.outputs * PLANE && skip.is_none_or(|s| s.len() >= self.outputs * PLANE));
+        for (g, weights) in self.fours.chunks_exact(self.taps.len()).enumerate() {
+            for f in frames.clone() {
+                let row = (f + 1) * ROW + PAD;
+                for m in (0..bands).step_by(8) {
+                    // SAFETY: the bounds were checked above, and every aarch64 processor has NEON.
+                    unsafe {
+                        let from = x.as_ptr().add(row + m);
+                        let mut sums: [float32x4_t; 2 * FOUR] = std::array::from_fn(|k| vdupq_n_f32(self.bias[g * FOUR + k / 2]));
+                        for (w, t) in weights.iter().zip(&self.taps) {
+                            let at = from.offset(*t);
+                            let (a, b, w) = (vld1q_f32(at), vld1q_f32(at.add(4)), vld1q_f32(w.as_ptr()));
+                            sums[0] = vfmaq_laneq_f32::<0>(sums[0], a, w);
+                            sums[1] = vfmaq_laneq_f32::<0>(sums[1], b, w);
+                            sums[2] = vfmaq_laneq_f32::<1>(sums[2], a, w);
+                            sums[3] = vfmaq_laneq_f32::<1>(sums[3], b, w);
+                            sums[4] = vfmaq_laneq_f32::<2>(sums[4], a, w);
+                            sums[5] = vfmaq_laneq_f32::<2>(sums[5], b, w);
+                            sums[6] = vfmaq_laneq_f32::<3>(sums[6], a, w);
+                            sums[7] = vfmaq_laneq_f32::<3>(sums[7], b, w);
+                        }
+                        for (k, sum) in sums.into_iter().enumerate() {
+                            let at = (g * FOUR + k / 2) * PLANE + row + m + k % 2 * 4;
+                            let sum = skip.map_or(sum, |s| vaddq_f32(sum, vld1q_f32(s.as_ptr().add(at))));
+                            vst1q_f32(out.as_mut_ptr().add(at), vmaxq_f32(sum, vdupq_n_f32(low)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[inline(always)]
+    fn run(&self, x: &[f32], out: &mut [f32], skip: Option<&[f32]>, frames: std::ops::Range<usize>, bands: usize, relu: bool) {
+        #[cfg(target_arch = "aarch64")]
+        if !self.fours.is_empty() {
+            return self.run_four(x, out, skip, frames, bands, relu);
+        }
+        self.run_one(x, out, skip, frames, bands, relu);
     }
     /// `out = max(0, conv(x) + skip)` for the given frames and the first `bands` bands (rounded up to a block).
     #[inline(always)]
-    fn run(&self, x: &[f32], out: &mut [f32], skip: Option<&[f32]>, frames: std::ops::Range<usize>, bands: usize, relu: bool) {
+    fn run_one(&self, x: &[f32], out: &mut [f32], skip: Option<&[f32]>, frames: std::ops::Range<usize>, bands: usize, relu: bool) {
         let low = if relu { 0.0 } else { f32::MIN };
         assert!(x.len() >= self.inputs * PLANE && out.len() >= self.outputs * PLANE);
         for (o, weights) in self.weights.chunks_exact(self.taps.len()).enumerate() {
@@ -411,6 +481,23 @@ mod tests {
         assert!(heard.confidence < 0.01, "{}", heard.confidence);
         let narrow = run(&e.net, &mut e.work);
         near(narrow.midi, heard.midi, 0.001);
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn four_outputs_at_once_give_the_same() {
+        let net = Net::new();
+        let mut seed = 1u32;
+        let mut noise = |n: usize| (0..n).map(|_| { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 8) as f32 / 8_388_608.0 - 1.0 }).collect::<Vec<f32>>();
+        let (x, skip) = (noise(CHANNELS * PLANE), noise(CHANNELS * PLANE));
+        for c in net.pairs.iter().flat_map(|(a, b)| [a, b]).chain([&net.first, &net.narrow, &net.loudest]) {
+            assert!(!c.fours.is_empty());
+            for (skip, frames, bands, relu) in [(None, 0..FRAMES, MELS, true), (Some(&skip[..]), 0..FRAMES, MELS, true), (None, ASKED - 2..FRAMES, NOTES, false)] {
+                let mut out = [vec![0.0; CHANNELS * PLANE], vec![0.0; CHANNELS * PLANE]];
+                c.run_one(&x, &mut out[0], skip, frames.clone(), bands, relu);
+                c.run_four(&x, &mut out[1], skip, frames, bands, relu);
+                out[0].iter().zip(&out[1]).for_each(|(a, b)| near(*b, *a, 1e-4 * a.abs().max(1.0)));
+            }
+        }
     }
     /// cargo test --release -p kara-dsp --lib one_look -- --ignored --nocapture
     #[test]

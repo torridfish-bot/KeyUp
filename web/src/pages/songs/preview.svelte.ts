@@ -113,7 +113,9 @@ class Previewer {
       if (e.name === 'NotAllowedError') ask();
     });
   }
-  private drop(c: Playing) { c.el.pause(); c.el.removeAttribute('src'); c.el.load(); this.bus?.remove(c); }
+  private drop(c: Playing) { c.el.pause(); c.el.removeAttribute('src'); c.el.load(); this.bus?.remove(c); this.rest(); }
+  /** 沒有歌在播就停下整條聲音路徑。它沒有聲音時也一直在算，會和舞台搶處理器。`load` 與 `listen` 會再打開。 */
+  private rest() { if (!this.cur && !this.coming) void this.bus?.ctx.suspend().catch(() => {}); }
   private leave(ms: number) { const c = this.cur; this.cur = null; this.heard = null; this.paused = false; if (!c) return; this.fade(c, 0, ms); setTimeout(() => { this.drop(c); if (!this.cur) this.muffle(false, 1); }, ms + 40); }
   private fade(c: Playing, to: number, ms: number) { this.bus?.ramp(c.gain.gain, to, ms); }
 }

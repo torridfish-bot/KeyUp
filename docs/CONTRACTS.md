@@ -264,8 +264,16 @@ Each computer decides two things for itself: whether songs are stored on this co
 - `ComputeStatus.hosts` lists every computer that new songs may be passed on to. `path` only goes further than the first computer when there is exactly one next step.
 - `GET /compute/host/playlists` returns the playlists of all computers, with `host` as the name.
 
+### Downloading only what is needed (2026-12-27)
+With `download=on_demand`, the on-site computer reads the table of contents of `GET /compute/songs/{id}/archive` with `Range` requests and downloads only the parts that it needs. The library computer needs no update.
+- Left out: `original` if there is an `instrumental`, `vocals` if there is also a `lead`, and the video if `features.video` is off. The song preview then plays the instrumental. If the video is turned on later, songs that are already on this computer have no video until they are downloaded again.
+- The parts form a complete `.kara` with its own manifest. The import checks it like any other archive. An interrupted download continues where it stopped, as long as the `ETag` is the same.
+- The whole archive is downloaded with `download=all`, or if the archive cannot be taken apart.
+- A download slower than 50 kB/s for 30 seconds connects again and continues. After three attempts without improvement, it stays connected.
+- Unfinished downloads are removed after one hour if no job needs them.
+
 ### Limiting downloaded songs (2026-12-25)
-`library_host.keep_gb` (number of GB, `null` or missing = no limit) applies only with `download=on_demand`. It is 20 when a library computer is newly connected; installations that already used one keep no limit. `ComputeLibrary.used_bytes` is the space taken by songs that the library also has.
+`library_host.keep_gb` (number of GB, `null` or missing = no limit) applies only with `download=on_demand`. It is 20 when a library computer is newly connected; installations that already used one keep no limit. `ComputeLibrary.used_bytes` is the space that the songs that the library also has take on this computer. The settings page offers 0.001 GB as “Only while in use”.
 - It is checked after a download and every hour. Files are removed until the total is under the limit, starting with the songs sung longest ago; for songs never sung, the time of the download counts. The song goes back to `away`, as if it had never been downloaded. Play counts, scores, favourites, playlists and recordings stay. A recording that is mixed with the song's accompaniment when played needs the song to be downloaded again.
 - Never removed: songs in a room (current, queued, restorable with undo, or sung in the last hour), played or downloaded recently, with a running job or an open question, changed on this computer, waiting for a newer version, being processed on the library computer, missing from the library, or not confirmed to be the same as the copy there. The list of the library is read again before each removal, so nothing is removed while it cannot be reached.
 

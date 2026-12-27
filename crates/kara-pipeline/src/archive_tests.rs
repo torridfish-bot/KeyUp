@@ -487,3 +487,31 @@ fn names_and_sources() {
     let l = s(Platform::Local, "file:///C:/x");
     assert!(l.url.is_none() && l.uploader.is_none() && l.external_id.is_none());
 }
+
+#[tokio::test]
+async fn a_slim_archive_has_only_what_is_needed_to_sing() {
+    let (from, to) = (Rig::new(), Rig::new());
+    let song = full(from.p.library(), "a", "T");
+    let f = from.dir.path().join("a.kara");
+    save(&from.p, &opts(&["a"]), None, &f);
+    let whole = fs::read(&f).unwrap();
+    let build = |p: &[Piece]| p.iter().flat_map(|p| match p { Piece::Bytes(b) => b.clone(), Piece::Copy { at, len } => whole[*at as usize..(at + len) as usize].to_vec() }).collect::<Vec<u8>>();
+
+    let plan = slim(io::Cursor::new(&whole), false).unwrap().expect("something to leave out");
+    assert_eq!(slim(io::Cursor::new(&whole), false).unwrap().unwrap(), plan, "a download can go on with the same plan");
+    let small = build(&plan);
+    assert!(small.len() < whole.len());
+    let g = to.dir.path().join("b.kara");
+    fs::write(&g, &small).unwrap();
+    let got = import(&to, &g, OnDuplicate::Skip).await.unwrap();
+    assert!(got.failed.is_empty(), "{:?}", got.failed);
+    let s = &got.songs[0].1;
+    assert!(s.video.is_none() && !s.readiness.video && s.readiness.playable && s.readiness.stems);
+    for k in [StemKind::Original, StemKind::Vocals] { assert!(!s.stems.contains_key(k.key())) }
+    for (k, a) in &s.stems { assert_eq!(fs::read(to.p.library().dir(&s.id).unwrap().join(&a.path)).unwrap(), fs::read(from.p.library().dir("a").unwrap().join(&song.stems[k].path)).unwrap()) }
+    assert!(s.stems.contains_key("instrumental") && s.stems.contains_key("lead"));
+    // Everything that is left is needed.
+    assert!(slim(io::Cursor::new(&small), false).unwrap().is_none());
+    let video = Archive::open(io::Cursor::new(build(&slim(io::Cursor::new(&whole), true).unwrap().unwrap()))).unwrap().song(0).unwrap();
+    assert!(video.video.is_some() && !video.stems.contains_key("original"));
+}

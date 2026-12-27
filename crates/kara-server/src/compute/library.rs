@@ -124,6 +124,11 @@ fn merge(c: &Connection, l: SongList) -> ApiResult<Vec<Id>> {
 const UNSENT: &str = "FROM songs WHERE away=0 AND temporary=0 AND confirmed=1 AND json_extract(json,'$.readiness.playable')=1 AND id NOT IN (SELECT local FROM library_songs WHERE local IS NOT NULL)";
 /// 已經確定歌曲庫有同一份的歌。移除這台的檔案後，可以再下載回來。
 const SAME: &str = "state=1 AND local=id AND (got_at>0 OR local_rev<>'' AND local_rev=rev)";
+/// 歌 `s` 在這台實際佔的空間。只下載需要的檔案時，比歌曲庫那份小。
+const HELD: &str = "((SELECT COALESCE(SUM(json_extract(value,'$.bytes')),0) FROM json_each(s.json,'$.stems'))+COALESCE(json_extract(s.json,'$.video.bytes'),0)+COALESCE(json_extract(s.json,'$.cover.bytes'),0))";
+fn held(c: &Connection) -> rusqlite::Result<f64> { c.query_row(&format!("SELECT COALESCE(SUM({HELD}),0.0) FROM (SELECT id FROM library_songs WHERE {SAME}) l JOIN songs s ON s.id=l.id"), [], |r| r.get(0)) }
+/// 中斷的下載放這麼久沒有動、也沒有工作在等，就刪掉。
+const STALE: Duration = Duration::from_secs(3600);
 
 impl Remote {
     pub fn library_host(&self) -> Option<LibraryHost> { self.settings().library_host.clone() }
@@ -186,19 +191,35 @@ impl Remote {
             if start.elapsed() > TURN { return Ok(failed.is_none()); }
         }
         // 清單剛更新過，對方現在連得上。
-        if self.library.tidy.swap(false, std::sync::atomic::Ordering::SeqCst) { self.tidy(&host).await.inspect_err(|_| self.library.tidy.store(true, std::sync::atomic::Ordering::SeqCst))?; }
+        if self.library.tidy.swap(false, std::sync::atomic::Ordering::SeqCst) { self.sweep(STALE).await; self.tidy(&host).await.inspect_err(|_| self.library.tidy.store(true, std::sync::atomic::Ordering::SeqCst))?; }
         Ok(false)
     }
     /// 有機會時檢查空間上限。
     pub(super) fn tidy_soon(&self) { if self.library_host().is_some() { self.library.tidy.store(true, std::sync::atomic::Ordering::SeqCst); self.library.poke.notify_one(); } }
+    /// 刪除沒有人在等的下載暫存檔。它們不算在空間上限裡，留著只會越積越多。
+    async fn sweep(&self, age: Duration) {
+        let Ok(mut dir) = tokio::fs::read_dir(&self.dir).await else { return };
+        while let Ok(Some(e)) = dir.next_entry().await {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some(id) = name.strip_prefix("library-").and_then(|n| n.strip_suffix(".kara").or(n.strip_suffix(".etag"))).filter(|i| is_id(i)) else { continue };
+            if !e.metadata().await.and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|t| t >= age)) { continue; }
+            let one = lock(&self.library.busy).entry(id.into()).or_default().clone();
+            // 正在下載，或等著繼續。
+            let Ok(_one) = one.try_lock() else { continue };
+            if self.jobs().await.iter().any(|j| active(j) && j.library_song.as_deref() == Some(id)) { continue; }
+            if name.ends_with(".etag") && self.dir.join(format!("library-{id}.kara")).exists() { continue; }
+            client::discard(&self.dir.join(format!("library-{id}.kara"))).await;
+            tracing::info!("removed an unfinished download");
+        }
+    }
     /// 下載的歌超過上限時，從最久沒唱的開始移除檔案；沒唱過的以下載時間為準。
     async fn tidy(&self, host: &Host) -> SvcResult<()> {
         let Some(gb) = self.library_host().filter(|h| h.download == LibraryDownload::OnDemand).and_then(|h| h.keep_gb) else { return Ok(()) };
         let limit = f64::from(gb) * 1e9;
         let (mut used, list): (f64, Vec<(Id, String, f64)>) = self.read(move |c| {
-            let used = c.query_row(&format!("SELECT COALESCE(SUM(bytes),0) FROM library_songs WHERE {SAME}"), [], |r| r.get(0))?;
+            let used = held(c)?;
             if used <= limit { return Ok((used, vec![])); }
-            let list = c.prepare(&format!("SELECT l.id,l.local_rev,l.bytes FROM (SELECT * FROM library_songs WHERE {SAME} AND rev=latest AND got_at<?1) l JOIN songs s ON s.id=l.id
+            let list = c.prepare(&format!("SELECT l.id,l.local_rev,CAST({HELD} AS REAL) FROM (SELECT * FROM library_songs WHERE {SAME} AND rev=latest AND got_at<?1) l JOIN songs s ON s.id=l.id
                 WHERE s.away=0 AND s.temporary=0 AND s.confirmed=1 ORDER BY COALESCE(s.last_played_at,CASE WHEN l.got_at>0 THEN l.got_at ELSE s.added_at END),l.id"))?
                 .query_map([now_ms() - JUST_GOT_MS], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
             Ok((used, list))
@@ -350,7 +371,11 @@ impl Remote {
     async fn bring(&self, host: &Host, id: &str, title: &str, by: Option<Id>, dup: OnDuplicate, progress: impl Fn(f32)) -> SvcResult<Id> {
         let file = self.dir.join(format!("library-{id}.kara"));
         self.moving(title, false, 0.0);
-        let got = host.download(&format!("/songs/{id}/archive"), &file, |a, b| { let p = a as f32 / b.max(1) as f32; self.moving(title, false, p); progress(p); }).await;
+        let (path, step) = (format!("/songs/{id}/archive"), |a: u64, b: u64| { let p = a as f32 / b.max(1) as f32; self.moving(title, false, p); progress(p); });
+        // 點歌時才下載，是為了快點開唱、少佔空間，所以只抓需要的檔案。全部下載時留下完整的一份。
+        let light = self.library_host().is_some_and(|h| h.download == LibraryDownload::OnDemand);
+        let video = self.settings().features.video;
+        let got = if light { host.download_song(&path, &file, video, step).await } else { host.download(&path, &file, step).await };
         lock(&self.library.view).now = None;
         got.map_err(|e| if e.code == ErrorCode::NotFound { missing() } else { e })?;
         let out = self.archives.import(file.clone(), vec![], dup, by).await;
@@ -426,7 +451,7 @@ impl Remote {
         self.read(move |c| {
             let (total, here): (u32, u32) = c.query_row("SELECT COUNT(*),COALESCE(SUM(state=1),0) FROM library_songs WHERE state<2", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
             let missing_bytes = c.query_row("SELECT COALESCE(SUM(bytes),0) FROM library_songs WHERE state=0", [], |r| r.get(0))?;
-            let used_bytes = c.query_row(&format!("SELECT COALESCE(SUM(bytes),0) FROM library_songs WHERE {SAME}"), [], |r| r.get(0))?;
+            let used_bytes = held(c)?;
             let (to_send, older): (u32, u32) = c.query_row(&format!("SELECT COALESCE(SUM(added_at>=?1),0),COALESCE(SUM(added_at<?1),0) {UNSENT}"), [since], |r| Ok((r.get(0)?, r.get(1)?)))?;
             Ok(Some(ComputeLibrary { online: v.online, name: conf.name, total, here, to_send, older, missing_bytes, used_bytes, now: v.now, error: v.error }))
         }).await

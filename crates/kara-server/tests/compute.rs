@@ -842,3 +842,57 @@ async fn an_existing_library_has_no_limit_until_one_is_chosen() {
     away.stop().await;
     home.stop().await;
 }
+
+/// 點歌時才下載：只抓演唱需要的檔案，中斷後從原處繼續，沒人要的暫存檔會刪掉。
+#[tokio::test]
+async fn only_what_is_needed_to_sing_is_downloaded() {
+    let (home, away) = (start(Opts::default()).await, start(Opts::default()).await);
+    template(&home);
+    let ((h, _), (a, _)) = (home.owner().await, away.owner().await);
+    let id = made(&home, &h, "只抓需要的").await;
+    let at = format!("127.0.0.1:{}", home.port);
+    assert_eq!(join(&away, &a, &home, &h, &at, &["library"], "on_demand").await.0, 200);
+    until("listed", async || listed(&away, &a, "只抓需要的").await.is_some()).await;
+    let mut stage = away.ws(json!({"kind": "stage", "token": a})).await;
+    stage.send(json!({"type": "enqueue", "song_id": id, "next": false, "singers": []})).await;
+    until("downloaded", async || listed(&away, &a, "只抓需要的").await.is_some_and(|s| s["away"] == false)).await;
+    let v = away.get(&format!("/songs/{id}"), Some(&a)).await.1;
+    assert!(v["stems"]["instrumental"].is_object() && v["stems"]["lead"].is_object() && v["stems"]["original"].is_null(), "{v}");
+    assert_eq!(v["readiness"]["playable"], true);
+    let (there, here) = (home.dir.join("library").join(&id), away.dir.join("library").join(&id));
+    assert!(there.join("original.flac").exists() && !here.join("original.flac").exists());
+    for f in ["instrumental.flac", "lead.flac", "backing.flac"] { assert!(std::fs::read(there.join(f)).unwrap() == std::fs::read(here.join(f)).unwrap(), "{f}"); }
+    // 上限看的是這台實際佔的空間
+    let used = away.get("/compute/library", Some(&a)).await.1["used_bytes"].as_f64().unwrap();
+    let media: u64 = std::fs::read_dir(&here).unwrap().flatten().filter(|e| !e.file_name().to_string_lossy().ends_with(".json")).map(|e| e.metadata().unwrap().len()).sum();
+    assert_eq!(used, media as f64);
+
+    // 中斷後接續，結果相同
+    let conf = away.app().settings().library_host.clone().unwrap();
+    let host = kara_server::compute::client::Host::open(&conf.url, &conf.token).await.unwrap();
+    let (path, to) = (format!("/songs/{id}/archive"), away.dir.join("part.kara"));
+    host.download_song(&path, &to, true, |_, _| {}).await.unwrap();
+    let whole = std::fs::read(&to).unwrap();
+    for cut in [1, 500, whole.len() / 2, whole.len() - 1, whole.len()] {
+        std::fs::write(&to, &whole[..cut]).unwrap();
+        let first = std::sync::Mutex::new(None);
+        host.download_song(&path, &to, true, |at, _| { first.lock().unwrap().get_or_insert(at); }).await.unwrap();
+        assert!(std::fs::read(&to).unwrap() == whole, "cut at {cut}");
+        assert!(first.lock().unwrap().is_none_or(|at| at > cut as u64), "goes on at {cut}");
+    }
+    // 對方的內容換過時從頭開始
+    std::fs::write(&to, &whole[..whole.len() / 2]).unwrap();
+    std::fs::write(to.with_extension("etag"), "\"other\" 1 true").unwrap();
+    host.download_song(&path, &to, true, |_, _| {}).await.unwrap();
+    assert!(std::fs::read(&to).unwrap() == whole);
+
+    // 放了很久又沒有人在等的暫存檔會刪掉，剛停下的留著
+    let left = |n: u32| away.dir.join("compute").join(format!("library-01a2ad2d-656d-72ab-97c7-24900000000{n}.kara"));
+    for n in [1, 2] { std::fs::write(left(n), b"half").unwrap(); }
+    std::fs::File::options().write(true).open(left(1)).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(7200)).unwrap();
+    away.app().services.imports.housekeeping().await;
+    until("swept", async || !left(1).exists()).await;
+    assert!(left(2).exists());
+    away.stop().await;
+    home.stop().await;
+}

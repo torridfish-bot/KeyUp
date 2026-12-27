@@ -91,6 +91,8 @@ enum Source {
     Bytes(Vec<u8>),
     /// Read again when the archive is sent, so it must not have changed since.
     File { path: PathBuf, modified: Option<SystemTime> },
+    /// In the archive that this one is made from, see [`slim`].
+    Elsewhere { at: u64 },
     #[cfg(test)]
     Zeros,
 }
@@ -150,11 +152,12 @@ pub fn export(lib: &Library, opts: &ExportOptions, playlist_name: Option<&str>, 
 enum Body {
     Bytes(Vec<u8>),
     File { path: PathBuf, bytes: u64, modified: Option<SystemTime> },
+    Elsewhere { at: u64, bytes: u64 },
     #[cfg(test)]
     Zeros(u64),
 }
 impl Body {
-    fn size(&self) -> u64 { match self { Body::Bytes(b) => b.len() as u64, Body::File { bytes, .. } => *bytes, #[cfg(test)] Body::Zeros(n) => *n } }
+    fn size(&self) -> u64 { match self { Body::Bytes(b) => b.len() as u64, Body::File { bytes, .. } | Body::Elsewhere { bytes, .. } => *bytes, #[cfg(test)] Body::Zeros(n) => *n } }
     fn sums(&self, ctl: &Control, read: &mut dyn FnMut(u64)) -> Result<(u32, String)> {
         let (mut crc, mut sha) = (crc32fast::Hasher::new(), Sha256::new());
         match self {
@@ -163,6 +166,7 @@ impl Body {
                 let n = pump(&mut File::open(path)?, u64::MAX, ctl, &mut |b| { crc.update(b); sha.update(b); read(b.len() as u64); Ok(()) })?;
                 if n != *bytes { return Err(changed(path).into()) }
             }
+            Body::Elsewhere { .. } => return Err(PipelineError::internal("this part is in another archive")),
             #[cfg(test)]
             Body::Zeros(n) => { pump(&mut io::repeat(0), *n, ctl, &mut |b| { crc.update(b); Ok(()) })?; }
         }
@@ -277,7 +281,7 @@ fn layout(entries: Vec<Entry>) -> (Vec<Segment>, u64) {
         central.extend([b"PK\x01\x02".as_slice(), &45u16.to_le_bytes(), &h, &[0; 10], &(offset.min(u32::MAX as u64) as u32).to_le_bytes(), e.name.as_bytes(), &extra].concat());
         add(head.len() as u64, Source::Bytes(head));
         let packed = e.packed;
-        offset = add(packed, match e.body { Body::Bytes(b) => Source::Bytes(b), Body::File { path, modified, .. } => Source::File { path, modified }, #[cfg(test)] Body::Zeros(_) => Source::Zeros });
+        offset = add(packed, match e.body { Body::Bytes(b) => Source::Bytes(b), Body::File { path, modified, .. } => Source::File { path, modified }, Body::Elsewhere { at, .. } => Source::Elsewhere { at }, #[cfg(test)] Body::Zeros(_) => Source::Zeros });
     }
     let size = central.len() as u64;
     if count >= u16::MAX as u64 || size >= u32::MAX as u64 || offset >= u32::MAX as u64 {
@@ -342,6 +346,7 @@ impl Read for ExportReader {
         let buf = &mut buf[..want];
         let n = match &s.source {
             Source::Bytes(b) => { buf.copy_from_slice(&b[from as usize..][..want]); want }
+            Source::Elsewhere { .. } => return Err(io::Error::other("this part is in another archive")),
             #[cfg(test)]
             Source::Zeros => { buf.fill(0); want }
             Source::File { path, modified } => {
@@ -529,6 +534,62 @@ impl<R: Read + Seek> Archive<R> {
         }
         Ok(())
     }
+}
+/// Consecutive bytes of a slimmer archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Piece {
+    Bytes(Vec<u8>),
+    /// To be copied from the full archive.
+    Copy { at: u64, len: u64 },
+}
+/// Plans an archive with only what is needed to sing the song in `full`, so that the rest does not have to be
+/// downloaded. Reads the table of contents and the small files, never the sound or the video. The same archive always
+/// gives the same plan. The result is a complete archive with checksums of its own and is imported like any other.
+/// Nothing if everything is needed, or if the archive cannot be taken apart.
+pub fn slim(full: impl Read + Seek, video: bool) -> Result<Option<Vec<Piece>>> {
+    let mut a = Archive::open(full)?;
+    if a.manifest.songs.len() != 1 { return Ok(None) }
+    let files = a.manifest.songs[0].files.clone();
+    let Some(about) = files.iter().find(|f| f.name == SONG) else { return Ok(None) };
+    // Older descriptions are upgraded with the whole folder at hand.
+    if package_version(&a.json(0, about)?)? != PACKAGE_VERSION { return Ok(None) }
+    let mut s = a.song(0)?;
+    // The mix is only for songs without separate parts, and both voices together only for songs without a lead.
+    let has = |s: &Song, k: StemKind| s.stems.contains_key(k.key());
+    if has(&s, StemKind::Instrumental) {
+        s.stems.remove(StemKind::Original.key());
+        if has(&s, StemKind::Lead) { s.stems.remove(StemKind::Vocals.key()); }
+    }
+    if !video { (s.video, s.readiness.video) = (None, false); }
+    let kept: HashSet<&String> = s.stems.values().chain(&s.video).chain(&s.cover).map(|a| &a.path).collect();
+    let needed = |f: &ListedFile| allowed(&f.name) == Some(FileKind::Json) || kept.contains(&f.name);
+    if files.iter().all(needed) { return Ok(None) }
+
+    let (mut listed, mut entries) = (vec![], vec![]);
+    for f in files.iter().filter(|f| needed(f)) {
+        let name = entry_name(0, &f.name);
+        if allowed(&f.name) == Some(FileKind::Json) {
+            let text = if f.name == SONG { serde_json::to_vec(&SongFile { version: PACKAGE_VERSION, song: &s })? } else { a.json(0, f)? };
+            let body = Body::Bytes(text);
+            let (crc, sha256) = body.sums(&Control::default(), &mut |_| {})?;
+            listed.push(ListedFile { name: f.name.clone(), bytes: body.size(), sha256 });
+            entries.push(Entry::new(name, crc, body)?);
+        } else {
+            let e = a.zip.by_name(&name).map_err(damaged)?;
+            let Some(at) = e.data_start().filter(|_| e.compression() == CompressionMethod::Stored) else { return Ok(None) };
+            listed.push(f.clone());
+            entries.push(Entry::new(name, e.crc32(), Body::Elsewhere { at, bytes: f.bytes })?);
+        }
+    }
+    let manifest = Manifest { songs: vec![Listed { files: listed }], ..a.manifest };
+    let body = Body::Bytes(serde_json::to_vec(&manifest)?);
+    let crc = body.sums(&Control::default(), &mut |_| {})?.0;
+    entries.insert(0, Entry::new(MANIFEST.into(), crc, body)?);
+    layout(entries).0.into_iter().map(|s| match s.source {
+        Source::Bytes(b) => Ok(Some(Piece::Bytes(b))),
+        Source::Elsewhere { at } => Ok(Some(Piece::Copy { at, len: s.len })),
+        _ => Err(PipelineError::internal("slim archive")),
+    }).collect()
 }
 struct Temp(PathBuf);
 impl Drop for Temp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }

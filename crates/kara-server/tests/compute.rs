@@ -850,6 +850,16 @@ async fn only_what_is_needed_to_sing_is_downloaded() {
     template(&home);
     let ((h, _), (a, _)) = (home.owner().await, away.owner().await);
     let id = made(&home, &h, "只抓需要的").await;
+    // 示範歌曲只登記了伴奏，這裡補成和真的歌一樣
+    let (there, here) = (home.dir.join("library").join(&id), away.dir.join("library").join(&id));
+    std::fs::copy(there.join("lead.flac"), there.join("vocals.flac")).unwrap();
+    let mut v: Value = library::read_json(&there.join("song.json")).unwrap().unwrap();
+    for k in ["original", "instrumental", "vocals", "lead", "backing"] {
+        let bytes = std::fs::metadata(there.join(format!("{k}.flac"))).unwrap().len() as f64;
+        v["stems"][k] = json!({"path": format!("{k}.flac"), "mime": "audio/flac", "bytes": bytes, "gain_db": 0.0});
+    }
+    library::write_json(&there.join("song.json"), &v).unwrap();
+    home.app().scan_library(true).await.unwrap();
     let at = format!("127.0.0.1:{}", home.port);
     assert_eq!(join(&away, &a, &home, &h, &at, &["library"], "on_demand").await.0, 200);
     until("listed", async || listed(&away, &a, "只抓需要的").await.is_some()).await;
@@ -859,8 +869,7 @@ async fn only_what_is_needed_to_sing_is_downloaded() {
     let v = away.get(&format!("/songs/{id}"), Some(&a)).await.1;
     assert!(v["stems"]["instrumental"].is_object() && v["stems"]["lead"].is_object() && v["stems"]["original"].is_null(), "{v}");
     assert_eq!(v["readiness"]["playable"], true);
-    let (there, here) = (home.dir.join("library").join(&id), away.dir.join("library").join(&id));
-    assert!(there.join("original.flac").exists() && !here.join("original.flac").exists());
+    for f in ["original.flac", "vocals.flac"] { assert!(there.join(f).exists() && !here.join(f).exists(), "{f}"); }
     for f in ["instrumental.flac", "lead.flac", "backing.flac"] { assert!(std::fs::read(there.join(f)).unwrap() == std::fs::read(here.join(f)).unwrap(), "{f}"); }
     // 上限看的是這台實際佔的空間
     let used = away.get("/compute/library", Some(&a)).await.1["used_bytes"].as_f64().unwrap();

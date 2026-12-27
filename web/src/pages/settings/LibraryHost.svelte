@@ -16,7 +16,7 @@
   /** 歌曲存放在另一台：連接、狀態與下載方式。 */
   const host = $derived(store.s!.library_host ?? null), hosts = $derived(store.s!.models.compute_hosts);
   /** 這台最多保留幾 GB；null 是不限制。目前的值不在清單裡時也列出來。 */
-  const SIZES = [5, 10, 20, 50, 100], keep = $derived(host?.keep_gb ?? null), sizes = $derived([...new Set(keep ? [...SIZES, keep] : SIZES)].sort((a, b) => a - b));
+  const SIZES = [5, 10, 20, 50, 100], /** 上限小到放不下任何一首：唱完就移除 */ NONE = 0.001, keep = $derived(host?.keep_gb ?? null), sizes = $derived([...new Set(keep && keep !== NONE ? [...SIZES, keep] : SIZES)].sort((a, b) => a - b));
   let v = $state.raw<ComputeLibrary | null>(null), ask = $state(false), busy = $state(false);
   const free = $derived((models.hw?.disk_free_gb ?? Infinity) * 1024 ** 3), tight = $derived(!!v && host?.download === 'all' && v.missing_bytes > free);
   async function load() { if (!host) return; try { v = await compute.library(); } catch { /* 下一輪再試 */ } }
@@ -41,7 +41,7 @@
     <Choice label={label('download_how')} value={host.download} options={(['all', 'on_demand'] as LibraryDownload[]).map((x) => ({ value: x, label: t(`settings.library_host.${x}`), hint: t(`settings.library_host.${x}_h`), tag: x === 'all' && v?.missing_bytes ? t('settings.library_host.need', { size: bytes(v.missing_bytes) }) : undefined }))} onchange={(download) => store.save({ library_host: { download } })} />
     {#if tight}<p class="bad" role="alert">{t('settings.models.no_space', { need: bytes(v!.missing_bytes), free: bytes(free) })}</p>{/if}
   </Row>
-  {#if host.download === 'on_demand'}<Row id="keep_gb">{#if v}<small class="num">{t('settings.library_host.used', { size: bytes(v.used_bytes) })}</small>{/if}<Pick label={label('keep_gb')} value={String(keep ?? '')} options={[...sizes.map((n) => ({ value: String(n), label: `${n} GB` })), { value: '', label: t('settings.library_host.no_limit') }]} onchange={(x) => store.save({ library_host: { keep_gb: x ? Number(x) : null } })} /></Row>{/if}
+  {#if host.download === 'on_demand'}<Row id="keep_gb">{#if v}<small class="num">{t('settings.library_host.used', { size: bytes(v.used_bytes) })}</small>{/if}<Pick label={label('keep_gb')} value={String(keep ?? '')} options={[{ value: String(NONE), label: t('settings.library_host.keep_none') }, ...sizes.map((n) => ({ value: String(n), label: `${n} GB` })), { value: '', label: t('settings.library_host.no_limit') }]} onchange={(x) => store.save({ library_host: { keep_gb: x ? Number(x) : null } })} /></Row>{/if}
 {/if}
 <Confirm bind:open={ask} title={t('settings.compute.gone_ask', { name: host?.name ?? '' })} hint={t('settings.library_host.gone_hint')} action={t('settings.compute.disconnect')} onyes={leave} />
 

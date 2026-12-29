@@ -83,6 +83,12 @@ const SPECIAL: &[(&str, &[&str])] = &[
     ("微笑み", &["ほほえみ", "えみ"]),
     ("良い", &["いい", "よい"]),
     ("行く", &["いく", "ゆく"]),
+    ("彷徨", &["さまよ"]),
+    ("泥濘", &["ぬかる"]),
+    ("破片", &["かけら"]),
+    ("足宛", &["もがい"]),
+    ("面", &["ずら"]),
+    ("面する", &["ずらする"]),
 ];
 
 /// Words IPADIC reads in a way lyrics do not.
@@ -100,6 +106,8 @@ const FIX: &[(&str, &str)] = &[
     ("永久", "とわ"),
     ("今日", "きょう"),
     ("一手", "いって"),
+    ("2人", "ふたり"),
+    ("２人", "ふたり"),
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -933,6 +941,23 @@ mod tests {
             w.iter().map(|w| (w.start, w.surface.as_str())).collect::<Vec<_>>(),
             [(1, "今"), (3, "上"), (4, "を")]
         );
+    }
+    #[test]
+    fn a_song_only_reading_is_heard() {
+        // 破片 is a word the dictionary knows, and its song reading can be trusted from what is heard.
+        assert_eq!(read("破片を", "破片", Some("かけらを")), "かけら");
+        assert_eq!(read("破片を", "破片", Some("はへんを")), "はへん");
+    }
+    #[test]
+    fn two_people() {
+        for s in ["2人が", "２人が"] {
+            let w = analyze(s);
+            assert_eq!(
+                (w[0].surface.as_str(), w[0].reading.as_str()),
+                (s.trim_end_matches('が'), "ふたり")
+            );
+            assert_eq!((w[1].surface.as_str(), w[1].reading.as_str()), ("が", "が"));
+        }
     }
     #[test]
     fn a_heard_reading_must_end_like_the_word() {

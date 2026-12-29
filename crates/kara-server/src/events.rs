@@ -497,6 +497,11 @@ pub async fn native_audio(app: AppState) {
 }
 async fn stage_load(app: &AppState, item: &QueueItem) -> Result<StageLoad, ApiError> {
     let dir = library::dir(&app.library(), &item.song.id).map_err(|e| e.0)?;
+    app.media_cache
+        .ensure_optional(&app.library(), &item.song.id, "chart.json")
+        .await
+        .map_err(|e| e.0)?;
+    let _ = app.media_cache.ensure(&app.library(), &item.song.id, "f0.json").await;
     let d = dir.clone();
     // The original vocal pitch only affects the expression score; skip it if unreadable.
     let (chart, f0) = tokio::task::spawn_blocking(move || {
@@ -512,6 +517,8 @@ async fn stage_load(app: &AppState, item: &QueueItem) -> Result<StageLoad, ApiEr
         relay_chart(c, p);
     }
     let s = app.settings();
+    app.media_cache.ensure_slots(&app.library(), &item.song).await.map_err(|e| e.0)?;
+    let media_hold = std::sync::Arc::new(app.media_cache.hold(&item.song.id));
     Ok(StageLoad {
         item_id: item.id.clone(),
         song: item.song.clone(),
@@ -522,6 +529,7 @@ async fn stage_load(app: &AppState, item: &QueueItem) -> Result<StageLoad, ApiEr
         difficulty: s.difficulty,
         f0,
         scoring: s.features.scoring && item.scoring && item.song.mode == ImportMode::Full,
+        media_hold: Some(media_hold),
     })
 }
 /// Do not reopen the device when only effects or volume differ, so that sound is not interrupted

@@ -16,6 +16,7 @@ pub mod events;
 pub mod files;
 pub mod images;
 pub mod library;
+pub mod media_cache;
 pub mod net;
 pub mod performances;
 pub mod phone_mics;
@@ -206,6 +207,19 @@ pub async fn run(mut cfg: ServerConfig) -> anyhow::Result<ServerHandle> {
     }
     voices.set_limits(db.write_sync(profiles::queue_limits)?);
     let app: AppState = Arc::new(App::new(cfg, db, settings, rooms, voices, services, remote));
+    // Clean leftover partial downloads before resumed jobs (which may download metadata) start.
+    app.media_cache.cleanup_parts(&app.library()).await;
+    let a = Arc::downgrade(&app);
+    app.services.imports.before_work(Arc::new(move |id| {
+        let a = a.clone();
+        Box::pin(async move {
+            let Some(a) = a.upgrade() else { return Ok(()) };
+            for f in ["chart.json", "f0.json"] {
+                a.media_cache.ensure_optional(&a.library(), &id, f).await.map_err(|e| e.0)?;
+            }
+            Ok(())
+        })
+    }));
     let a = Arc::downgrade(&app);
     app.services.imports.watch_songs(Arc::new(move |s| {
         a.upgrade().is_some_and(|a| a.rooms.all().iter().any(|r| r.lock().sings(s)))

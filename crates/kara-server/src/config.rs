@@ -41,6 +41,46 @@ impl Range {
     }
 }
 
+/// One remote storage: a base URL and an optional bearer token.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct MediaSourceConfig {
+    pub url: String,
+    #[serde(default)]
+    pub token: Option<String>,
+}
+/// Optional per-song overrides selecting a storage source for metadata or media.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct SongStorageConfig {
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub metadata_source: Option<String>,
+    #[serde(default)]
+    pub media_source: Option<String>,
+}
+/// A local JSON catalog describing several generic HTTP storage sources.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct StorageCatalog {
+    #[serde(default)]
+    pub default_source: Option<String>,
+    #[serde(default)]
+    pub sources: std::collections::HashMap<String, MediaSourceConfig>,
+    #[serde(default)]
+    pub songs: std::collections::HashMap<String, SongStorageConfig>,
+}
+/// Options for remote media: metadata stays in the library folder, while large media files are
+/// downloaded on demand and cached locally.
+#[derive(Debug, Clone)]
+pub struct MediaCacheConfig {
+    /// Named HTTP storage sources. Files are requested as `<url>/<song id>/<name>`.
+    pub sources: std::collections::HashMap<String, MediaSourceConfig>,
+    /// Source used when a song has no override.
+    pub default_source: Option<String>,
+    /// Per-song source overrides.
+    pub songs: std::collections::HashMap<String, SongStorageConfig>,
+    /// Maximum number of songs whose media files may stay in the local cache.
+    pub cache_songs: usize,
+}
 /// Options for demo data.
 #[derive(Debug, Clone, Default)]
 pub struct DemoOptions {
@@ -65,6 +105,8 @@ pub struct ServerConfig {
     /// Running embedded in the desktop app.
     pub embedded: bool,
     pub demo: Option<DemoOptions>,
+    /// Remote media source + local LRU cache settings.
+    pub media_cache: Option<MediaCacheConfig>,
     /// The frontend is served by the Vite development server instead, e.g. http://localhost:5173.
     pub dev_proxy: Option<String>,
     pub allow_hosts: Vec<String>,
@@ -106,6 +148,7 @@ impl ServerConfig {
             headless: false,
             embedded: false,
             demo: None,
+            media_cache: None,
             dev_proxy: None,
             allow_hosts: vec![],
             allow_origins: vec![],
@@ -135,6 +178,44 @@ impl ServerConfig {
         let mut c = Self::new(data);
         if let Some(m) = var("KARAOKE_MODELS") {
             c.models_dir = m;
+        }
+        let limit = std::env::var("KARAOKE_MEDIA_CACHE_SONGS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(3);
+        if let Some(path) =
+            std::env::var("KARAOKE_STORAGE_CATALOG").ok().filter(|s| !s.trim().is_empty())
+        {
+            match std::fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<StorageCatalog>(&b).ok())
+            {
+                Some(cat) => {
+                    c.media_cache = Some(MediaCacheConfig {
+                        sources: cat.sources,
+                        default_source: cat.default_source,
+                        songs: cat.songs,
+                        cache_songs: limit,
+                    });
+                }
+                None => tracing::error!("cannot read storage catalog at {path}"),
+            }
+        } else if let Some(source) = std::env::var("KARAOKE_MEDIA_SOURCE")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            let token = std::env::var("KARAOKE_MEDIA_TOKEN").ok().filter(|s| !s.is_empty());
+            c.media_cache = Some(MediaCacheConfig {
+                sources: std::collections::HashMap::from([(
+                    "default".to_owned(),
+                    MediaSourceConfig { url: source, token },
+                )]),
+                default_source: Some("default".to_owned()),
+                songs: std::collections::HashMap::new(),
+                cache_songs: limit,
+            });
         }
         c
     }

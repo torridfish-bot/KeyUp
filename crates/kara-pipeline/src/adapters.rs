@@ -741,6 +741,15 @@ impl Stack {
     /// Must run inside a Tokio runtime. Downloads nothing; tools and models arrive when first
     /// needed. `engine` replaces the models, for tests.
     pub async fn open(data_dir: &Path, models_dir: &Path, settings: &AppSettings) -> Result<Self> {
+        Self::open_with(data_dir, models_dir, settings, None).await
+    }
+    /// [`Self::open`] with a hook for [`PipelineConfig::before_work`].
+    pub async fn open_with(
+        data_dir: &Path,
+        models_dir: &Path,
+        settings: &AppSettings,
+        before_work: Option<crate::BeforeWork>,
+    ) -> Result<Self> {
         let tools = Tools::new(
             data_dir.join("tools"),
             ToolsOptions { proxy: settings.import.proxy.clone(), ..Default::default() },
@@ -775,6 +784,7 @@ impl Stack {
             import: settings.import_plan(),
             parallel: settings.models.parallel_jobs,
             uploads: crate::uploads_in(data_dir.join("uploads")),
+            before_work,
         };
         let pipeline = Pipeline::open(
             cfg,
